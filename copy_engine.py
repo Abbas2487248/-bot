@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+import json
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -65,12 +66,47 @@ def _to_bool(value: Any) -> bool:
 def _fmt_num(value: Any, decimals: int = 2) -> str:
     num = _to_float(value)
     if num is None:
-        return "غير متاح"
+        return "N/A"
     return f"{round(num, decimals):.{decimals}f}"
+
+
+def _classify_chain(chain_value: Any, address_value: Any = "") -> str:
+    ch = str(chain_value or "").strip().lower()
+    addr = str(address_value or "").strip()
+    if ch in {"solana", "sol"}:
+        return "solana"
+    if ch in {"evm", "ethereum", "eth", "polygon", "matic", "bsc", "bnb", "arbitrum", "base"}:
+        return "evm"
+    if addr.startswith("0x") and len(addr) >= 40:
+        return "evm"
+    return ch or "evm"
 
 
 def is_trading_stopped() -> bool:
     return _to_bool(os.getenv("STOP_ALL_TRADING", "0"))
+
+
+def _read_wallets_file_fallback(wallets_file: str) -> List[Dict[str, Any]]:
+    path = Path(wallets_file)
+    if not path.is_absolute():
+        base_dir = Path(__file__).resolve().parent
+        candidate_path = base_dir / path
+        if candidate_path.exists():
+            path = candidate_path
+    if not path.exists():
+        return []
+    try:
+        content = path.read_text(encoding="utf-8")
+        data = json.loads(content)
+        if isinstance(data, list):
+            return [w for w in data if isinstance(w, dict)]
+        if isinstance(data, dict):
+            wallets = data.get("wallets")
+            if isinstance(wallets, list):
+                return [w for w in wallets if isinstance(w, dict)]
+    except Exception:
+        return []
+    return []
 
 
 def evaluate_buy_conditions(candidate: Dict[str, Any]) -> Dict[str, Any]:
@@ -80,6 +116,14 @@ def evaluate_buy_conditions(candidate: Dict[str, Any]) -> Dict[str, Any]:
             "passed_count": 0,
             "total_conditions": 6,
             "reasons": ["بيانات العملة غير صالحة"],
+            "details": [
+                "1. محفظة المطور (<5%): ❌",
+                "2. أعلى 10 محافظ (<35%): ❌",
+                "3. بدون شراء مجمّع: ❌",
+                "4. السيولة مقفلة: ❌",
+                "5. تغير السعر 1h (<=100%): ❌",
+                "6. احتفاظ المحفظة الذكية: ❌",
+            ],
             "checks": {},
         }
 
@@ -99,19 +143,28 @@ def evaluate_buy_conditions(candidate: Dict[str, Any]) -> Dict[str, Any]:
         "smart_wallet_holding": smart_wallet_holding,
     }
 
+    details = [
+        f"1. محفظة المطور (<5%): {'✅' if checks['dev_wallet_under_5pct'] else '❌'} ({_fmt_num(dev_wallet_pct)}%)",
+        f"2. أعلى 10 محافظ (<35%): {'✅' if checks['top10_holders_under_35pct'] else '❌'} ({_fmt_num(top10_holders_pct)}%)",
+        f"3. بدون شراء مجمّع: {'✅' if checks['no_bundled_buys'] else '❌'}",
+        f"4. السيولة مقفلة: {'✅' if checks['liquidity_locked'] else '❌'}",
+        f"5. تغير السعر 1h (<=100%): {'✅' if checks['price_change_1h_le_100pct'] else '❌'} ({_fmt_num(price_change_1h_pct)}%)",
+        f"6. احتفاظ المحفظة الذكية: {'✅' if checks['smart_wallet_holding'] else '❌'}",
+    ]
+
     reasons: List[str] = []
     if not checks["dev_wallet_under_5pct"]:
-        reasons.append(f"محفظة المطور ({_fmt_num(dev_wallet_pct)}%) ليست أقل من 5%")
+        reasons.append(f"محفظة المطور ({_fmt_num(dev_wallet_pct)}%) >= 5%")
     if not checks["top10_holders_under_35pct"]:
-        reasons.append(f"أعلى 10 محافظ ({_fmt_num(top10_holders_pct)}%) ليست أقل من 35%")
+        reasons.append(f"أعلى 10 محافظ ({_fmt_num(top10_holders_pct)}%) >= 35%")
     if not checks["no_bundled_buys"]:
-        reasons.append("يوجد شراء مجمّع")
+        reasons.append("شراء مجمّع")
     if not checks["liquidity_locked"]:
         reasons.append("السيولة غير مقفلة")
     if not checks["price_change_1h_le_100pct"]:
-        reasons.append(f"تغير السعر خلال ساعة ({_fmt_num(price_change_1h_pct)}%) أعلى من 100%")
+        reasons.append(f"تغير السعر 1h ({_fmt_num(price_change_1h_pct)}%) > 100%")
     if not checks["smart_wallet_holding"]:
-        reasons.append("المحفظة الذكية لا تحتفظ بالعملة حالياً")
+        reasons.append("المحفظة الذكية لا تحتفظ بالعملة")
 
     passed_count = sum(1 for v in checks.values() if v)
     return {
@@ -119,6 +172,7 @@ def evaluate_buy_conditions(candidate: Dict[str, Any]) -> Dict[str, Any]:
         "passed_count": passed_count,
         "total_conditions": 6,
         "reasons": reasons,
+        "details": details,
         "checks": checks,
     }
 
@@ -136,9 +190,9 @@ def evaluate_exit_conditions(position: Dict[str, Any]) -> Dict[str, Any]:
     if smart_wallet_exited:
         reasons.append("خروج المحفظة الذكية")
     if pnl_pct is not None and stop_loss_pct is not None and pnl_pct <= -abs(stop_loss_pct):
-        reasons.append(f"تحقق وقف الخسارة ({_fmt_num(pnl_pct)}%)")
+        reasons.append(f"وقف خسارة ({_fmt_num(pnl_pct)}%)")
     if pnl_pct is not None and take_profit_pct is not None and pnl_pct >= abs(take_profit_pct):
-        reasons.append(f"تحقق جني الأرباح ({_fmt_num(pnl_pct)}%)")
+        reasons.append(f"جني أرباح ({_fmt_num(pnl_pct)}%)")
 
     return {
         "should_exit": len(reasons) > 0,
@@ -148,89 +202,107 @@ def evaluate_exit_conditions(position: Dict[str, Any]) -> Dict[str, Any]:
 
 def _safe_collect_snapshots(wallets_file: str) -> Dict[str, Any]:
     path_obj = Path(wallets_file)
+    if not path_obj.is_absolute():
+        base_dir = Path(__file__).resolve().parent
+        candidate_path = base_dir / path_obj
+        if candidate_path.exists():
+            path_obj = candidate_path
+
     target_path = str(path_obj)
+    raw: Any = None
+    error_msg: Optional[str] = None
+
     try:
         raw = collect_smart_money_snapshots(wallets_file=target_path)
     except TypeError:
         try:
             raw = collect_smart_money_snapshots()
         except Exception as exc:
-            return {
-                "total_wallets": 0,
-                "evm_wallets_count": 0,
-                "solana_wallets_count": 0,
-                "other_wallets_count": 0,
-                "items": [],
-                "error": str(exc),
-            }
+            error_msg = str(exc)
     except Exception as exc:
-        return {
-            "total_wallets": 0,
-            "evm_wallets_count": 0,
-            "solana_wallets_count": 0,
-            "other_wallets_count": 0,
-            "items": [],
-            "error": str(exc),
-        }
+        error_msg = str(exc)
 
+    items: List[Dict[str, Any]] = []
     if isinstance(raw, dict):
-        items = raw.get("items")
-        if not isinstance(items, list):
-            items = raw.get("snapshots") if isinstance(raw.get("snapshots"), list) else []
+        candidate_items = raw.get("items")
+        if not isinstance(candidate_items, list):
+            candidate_items = raw.get("snapshots") if isinstance(raw.get("snapshots"), list) else []
+        items = [x for x in candidate_items if isinstance(x, dict)]
+    elif isinstance(raw, list):
+        items = [x for x in raw if isinstance(x, dict)]
 
-        evm_cnt = 0
-        sol_cnt = 0
-        other_cnt = 0
-        for item in items:
-            if isinstance(item, dict):
-                ch = str(item.get("chain") or "evm").strip().lower()
-                if ch == "solana" or ch == "sol":
-                    sol_cnt += 1
-                elif ch in {"evm", "ethereum", "eth", "polygon", "matic", "bsc", "bnb", "arbitrum", "base"}:
-                    evm_cnt += 1
-                else:
-                    other_cnt += 1
+    if not items:
+        fallback_wallets = _read_wallets_file_fallback(target_path)
+        for idx, w in enumerate(fallback_wallets, start=1):
+            if w.get("enabled") is False:
+                continue
+            addr = str(w.get("address") or w.get("wallet") or "").strip()
+            if not addr:
+                continue
+            label = str(w.get("label") or f"Wallet {idx}").strip()
+            ch = _classify_chain(w.get("chain"), addr)
+            items.append(
+                {
+                    "wallet": addr,
+                    "label": label,
+                    "chain": ch,
+                    "token": w.get("token"),
+                    "still_holding": _to_bool(w.get("still_holding")),
+                    "has_new_buy": _to_bool(w.get("has_new_buy")),
+                    "note": "محمّلة من smart_wallets.json",
+                    "metrics": w.get("metrics") if isinstance(w.get("metrics"), dict) else {},
+                }
+            )
 
-        total_w = int(raw.get("total_wallets") or len(items))
-        sol_total = int(raw.get("solana_wallets_count") or sol_cnt)
-        evm_total = int(raw.get("evm_wallets_count") or evm_cnt)
+    evm_cnt = 0
+    sol_cnt = 0
+    other_cnt = 0
+    for item in items:
+        ch = _classify_chain(item.get("chain"), item.get("wallet"))
+        item["chain"] = ch
+        if ch == "solana":
+            sol_cnt += 1
+        elif ch == "evm":
+            evm_cnt += 1
+        else:
+            other_cnt += 1
 
-        normalized = dict(raw)
-        normalized["items"] = items
-        normalized["total_wallets"] = total_w
-        normalized["solana_wallets_count"] = sol_total
-        normalized["evm_wallets_count"] = evm_total
-        normalized["other_wallets_count"] = other_cnt
-        return normalized
-
-    if isinstance(raw, list):
-        evm_cnt = 0
-        sol_cnt = 0
-        other_cnt = 0
-        for item in raw:
-            if isinstance(item, dict):
-                ch = str(item.get("chain") or "evm").strip().lower()
-                if ch == "solana" or ch == "sol":
-                    sol_cnt += 1
-                elif ch in {"evm", "ethereum", "eth", "polygon", "matic", "bsc", "bnb", "arbitrum", "base"}:
-                    evm_cnt += 1
-                else:
-                    other_cnt += 1
-        return {
-            "total_wallets": len(raw),
-            "evm_wallets_count": evm_cnt,
-            "solana_wallets_count": sol_cnt,
-            "other_wallets_count": other_cnt,
-            "items": raw,
-        }
-
-    return {
-        "total_wallets": 0,
-        "evm_wallets_count": 0,
-        "solana_wallets_count": 0,
-        "other_wallets_count": 0,
-        "items": [],
+    total_w = len(items)
+    result: Dict[str, Any] = {
+        "total_wallets": total_w,
+        "evm_wallets_count": evm_cnt,
+        "solana_wallets_count": sol_cnt,
+        "other_wallets_count": other_cnt,
+        "items": items,
     }
+    if error_msg:
+        result["source_note"] = f"fallback ({error_msg})"
+    return result
+
+
+def _build_candidates_from_snapshots(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    built: List[Dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        metrics = item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
+        token = item.get("token")
+        wallet = str(item.get("wallet") or "").strip()
+        label = str(item.get("label") or "").strip()
+        chain = str(item.get("chain") or "evm").strip().upper()
+
+        has_metrics = bool(metrics)
+        has_token = bool(token)
+        if has_metrics or has_token:
+            cand = dict(metrics)
+            cand.setdefault("symbol", token or label or (wallet[:8] if wallet else "Asset"))
+            cand.setdefault("token", token)
+            cand.setdefault("wallet", wallet)
+            cand.setdefault("chain", chain)
+            if "smart_wallet_holding" not in cand:
+                cand["smart_wallet_holding"] = _to_bool(item.get("still_holding")) or _to_bool(item.get("has_new_buy"))
+            built.append(cand)
+    return built
 
 
 class SmartMoneyCopyEngine:
@@ -270,7 +342,7 @@ class SmartMoneyCopyEngine:
             return ""
 
         wallet = str(data.get("wallet") or "").strip()
-        chain = str(data.get("chain") or "evm").strip().upper()
+        chain = _classify_chain(data.get("chain"), wallet).upper()
         token = data.get("token")
         has_new_buy = _to_bool(data.get("has_new_buy"))
         still_holding = _to_bool(data.get("still_holding"))
@@ -281,26 +353,20 @@ class SmartMoneyCopyEngine:
         short_wallet = f"{wallet[:6]}...{wallet[-4:]}" if len(wallet) > 10 else wallet
 
         if is_trading_stopped() or self.stopped_manual:
-            return f"🔴 [{chain}] محفظة {short_wallet}: متوقفة بسبب مفتاح الإيقاف"
+            return f"🔴 [{chain}] محفظة {short_wallet}: متوقفة"
 
         if has_new_buy and token:
             metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
             eval_res = evaluate_buy_conditions(metrics)
             if eval_res["passed"]:
-                return (
-                    f"🟢 [{chain}] محفظة {short_wallet} | عملة {token}: "
-                    f"مستوفية للشروط ({eval_res['passed_count']}/6)"
-                )
+                return f"🟢 [{chain}] محفظة {short_wallet} | {token}: مستوفية ({eval_res['passed_count']}/6)"
             reasons_txt = "، ".join(eval_res["reasons"])
-            return (
-                f"🟡 [{chain}] محفظة {short_wallet} | عملة {token}: "
-                f"مستوفية ({eval_res['passed_count']}/6) — {reasons_txt}"
-            )
+            return f"🟡 [{chain}] محفظة {short_wallet} | {token}: ({eval_res['passed_count']}/6) — {reasons_txt}"
 
         if still_holding and token:
-            return f"🔵 [{chain}] محفظة {short_wallet} | عملة {token}: متابعة مستمرة"
+            return f"🔵 [{chain}] محفظة {short_wallet} | {token}: متابعة"
 
-        return ""
+        return f"⚪ [{chain}] محفظة {short_wallet}: بانتظار إشارة"
 
     def run_cycle(
         self,
@@ -309,9 +375,15 @@ class SmartMoneyCopyEngine:
     ) -> Dict[str, Any]:
         stopped = is_trading_stopped() or self.stopped_manual
         snapshots_data = _safe_collect_snapshots(self.wallets_file)
+        items = snapshots_data.get("items") if isinstance(snapshots_data.get("items"), list) else []
 
         active_positions = list(positions) if positions is not None else self.positions
-        active_candidates = list(candidates) if candidates is not None else self.candidates
+        if candidates is not None:
+            active_candidates = list(candidates)
+        elif self.candidates:
+            active_candidates = list(self.candidates)
+        else:
+            active_candidates = _build_candidates_from_snapshots(items)
 
         exits: List[Dict[str, Any]] = []
         kept_positions: List[Dict[str, Any]] = []
@@ -327,39 +399,41 @@ class SmartMoneyCopyEngine:
         approved_entries: List[Dict[str, Any]] = []
         rejected_entries: List[Dict[str, Any]] = []
 
-        if stopped:
-            for cand in active_candidates:
+        for cand in active_candidates:
+            result = evaluate_buy_conditions(cand)
+            if stopped:
+                entry_reasons = ["إيقاف التداول مفعل (STOP_ALL_TRADING)"] + list(result["reasons"])
                 rejected_entries.append(
                     {
                         "candidate": cand,
-                        "passed_count": 0,
-                        "total_conditions": 6,
-                        "reasons": ["إيقاف التداول مفعل (STOP_ALL_TRADING)"],
+                        "passed_count": result["passed_count"],
+                        "total_conditions": result["total_conditions"],
+                        "reasons": entry_reasons,
+                        "details": result["details"],
                     }
                 )
-        else:
-            for cand in active_candidates:
-                result = evaluate_buy_conditions(cand)
-                if result["passed"]:
-                    approved_entries.append(
-                        {
-                            "candidate": cand,
-                            "passed_count": result["passed_count"],
-                            "total_conditions": result["total_conditions"],
-                            "checks": result["checks"],
-                        }
-                    )
-                else:
-                    rejected_entries.append(
-                        {
-                            "candidate": cand,
-                            "passed_count": result["passed_count"],
-                            "total_conditions": result["total_conditions"],
-                            "reasons": result["reasons"],
-                        }
-                    )
+            elif result["passed"]:
+                approved_entries.append(
+                    {
+                        "candidate": cand,
+                        "passed_count": result["passed_count"],
+                        "total_conditions": result["total_conditions"],
+                        "details": result["details"],
+                        "checks": result["checks"],
+                    }
+                )
+            else:
+                rejected_entries.append(
+                    {
+                        "candidate": cand,
+                        "passed_count": result["passed_count"],
+                        "total_conditions": result["total_conditions"],
+                        "reasons": result["reasons"],
+                        "details": result["details"],
+                    }
+                )
 
-        return {
+        cycle_output: Dict[str, Any] = {
             "trading_stopped": stopped,
             "snapshots": snapshots_data,
             "exits": exits,
@@ -367,41 +441,62 @@ class SmartMoneyCopyEngine:
             "rejected_entries": rejected_entries,
             "open_positions_count": len(self.positions),
         }
+        report_text = self.format_summary(cycle_output)
+        cycle_output["summary_text"] = report_text
+        cycle_output["telegram_report"] = report_text
+        return cycle_output
 
     def format_summary(self, cycle_result: Dict[str, Any]) -> str:
         snaps = cycle_result.get("snapshots") if isinstance(cycle_result.get("snapshots"), dict) else {}
         total_w = int(snaps.get("total_wallets") or 0)
         evm_w = int(snaps.get("evm_wallets_count") or 0)
         sol_w = int(snaps.get("solana_wallets_count") or 0)
-        stopped = bool(cycle_result.get("trading_stopped", False))
+        other_w = int(snaps.get("other_wallets_count") or 0)
+        items = snaps.get("items") if isinstance(snaps.get("items"), list) else []
 
+        stopped = bool(cycle_result.get("trading_stopped", False))
         approved_list = cycle_result.get("approved_entries") if isinstance(cycle_result.get("approved_entries"), list) else []
         rejected_list = cycle_result.get("rejected_entries") if isinstance(cycle_result.get("rejected_entries"), list) else []
         exits_list = cycle_result.get("exits") if isinstance(cycle_result.get("exits"), list) else []
 
-        approved = len(approved_list)
-        rejected = len(rejected_list)
-        exits = len(exits_list)
-
         status_line = "⛔ التداول متوقف (STOP_ALL_TRADING)" if stopped else "✅ التداول نشط"
-        lines = [
+        lines: List[str] = [
+            "📊 ملخص المحافظ والنقاط الـ6",
             status_line,
-            f"المحافظ: {total_w} إجمالي | {evm_w} EVM | {sol_w} سولانا",
-            f"تقرير الشروط الـ6: {approved} مقبول | {rejected} مرفوض | {exits} خروج",
+            f"• المحافظ: {total_w} إجمالي | {evm_w} EVM | {sol_w} سولانا" + (f" | {other_w} أخرى" if other_w else ""),
+            f"• النقاط الـ6: {len(approved_list)} مقبول | {len(rejected_list)} مرفوض | {len(exits_list)} خروج",
         ]
 
-        for entry in approved_list[:5]:
-            cand = entry.get("candidate") if isinstance(entry.get("candidate"), dict) else {}
-            sym = cand.get("symbol") or cand.get("token") or cand.get("address") or "عملة"
-            lines.append(f"🟢 جاهز ({entry.get('passed_count', 6)}/6): {sym}")
+        if items:
+            lines.append("• قائمة المحافظ:")
+            for w_item in items[:8]:
+                addr = str(w_item.get("wallet") or "").strip()
+                short_addr = f"{addr[:6]}...{addr[-4:]}" if len(addr) > 10 else (addr or "غير معروف")
+                lbl = str(w_item.get("label") or "").strip()
+                ch = str(w_item.get("chain") or "evm").strip().upper()
+                title = f"{lbl} ({short_addr})" if lbl else short_addr
+                lines.append(f"  - [{ch}] {title}")
+        else:
+            lines.append("• قائمة المحافظ: لا توجد محافظ مفعّلة حالياً")
 
-        for entry in rejected_list[:5]:
-            cand = entry.get("candidate") if isinstance(entry.get("candidate"), dict) else {}
-            sym = cand.get("symbol") or cand.get("token") or cand.get("address") or "عملة"
-            p_cnt = entry.get("passed_count", 0)
-            reasons = entry.get("reasons") if isinstance(entry.get("reasons"), list) else []
-            reason_txt = "، ".join(str(r) for r in reasons[:3]) if reasons else "غير مستوفٍ"
-            lines.append(f"🟡 مرفوض ({p_cnt}/6) [{sym}]: {reason_txt}")
+        if approved_list:
+            lines.append("• المقبولون (6/6):")
+            for entry in approved_list[:5]:
+                cand = entry.get("candidate") if isinstance(entry.get("candidate"), dict) else {}
+                sym = cand.get("symbol") or cand.get("token") or cand.get("wallet") or "عملة"
+                lines.append(f"  🟢 {sym} ({entry.get('passed_count', 6)}/6)")
+
+        if rejected_list:
+            lines.append("• فحص النقاط الـ6 للمرشحين:")
+            for entry in rejected_list[:5]:
+                cand = entry.get("candidate") if isinstance(entry.get("candidate"), dict) else {}
+                sym = cand.get("symbol") or cand.get("token") or cand.get("wallet") or "عملة"
+                p_cnt = entry.get("passed_count", 0)
+                reasons = entry.get("reasons") if isinstance(entry.get("reasons"), list) else []
+                r_txt = "، ".join(str(r) for r in reasons[:3]) if reasons else "لم تكتمل الشروط"
+                lines.append(f"  🟡 {sym} ({p_cnt}/6): {r_txt}")
+        elif not approved_list:
+            lines.append("• فحص النقاط الـ6: لا توجد عملات مرشحة للفحص في هذه الدورة")
 
         return "\n".join(lines)
 
@@ -413,5 +508,12 @@ def run_copy_engine_cycle(wallets_file: str = "smart_wallets.json") -> Dict[str,
         trailing_trail_pct=_to_float(os.getenv("COPY_TRAILING_PCT")) or 0.05,
     )
     result = engine.run_cycle()
-    result["summary_text"] = engine.format_summary(result)
+    report_text = engine.format_summary(result)
+    result["summary_text"] = report_text
+    result["telegram_report"] = report_text
     return result
+
+
+def get_wallets_and_conditions_report(wallets_file: str = "smart_wallets.json") -> str:
+    res = run_copy_engine_cycle(wallets_file=wallets_file)
+    return str(res.get("telegram_report") or res.get("summary_text") or "")
