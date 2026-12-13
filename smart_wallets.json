@@ -1,2 +1,38 @@
 [
+  {
+    "address": "0xd0D3F78C6F1bde52E6013c58D132fAec5306eF23",
+    "chain": "evm",
+    "label": "Wallet 1",
+    "enabled": true
+  },
+  {
+    "address": "0x5EBF613eFeD6154312a9c0568C083a8fcf517D49",
+    "chain": "evm",
+    "label": "Wallet 2",
+    "enabled": true
+  },
+  {
+    "address": "0x266445D3d5179ffa5D56421508AeefF80C392F96",
+    "chain": "evm",
+    "label": "Wallet 3",
+    "enabled": true
+  },
+  {
+    "address": "0x27c9fa86c91b84ddfa15de58c482ff662498d65d",
+    "chain": "evm",
+    "label": "Wallet 4",
+    "enabled": true
+  },
+  {
+    "address": "0x7fdafde5cfb5465924316eced2d3715494c517d1",
+    "chain": "evm",
+    "label": "Wallet 5",
+    "enabled": true
+  },
+  {
+    "address": "0x9df286bcee3b6b20eddcbe763ddd3a30ef3bc665",
+    "chain": "evm",
+    "label": "Wallet 6",
+    "enabled": true
+  }
 ]
