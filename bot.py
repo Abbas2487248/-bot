@@ -8,6 +8,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
+from copy_engine import SmartMoneyCopyEngine, run_copy_engine_cycle
+
+try:
+    from smart_sources import build_snapshots_from_smart_sources
+except ImportError:
+    from smart_sources import collect_smart_money_snapshots as build_snapshots_from_smart_sources
+
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("CHAT_ID", "6205295592").strip()
 GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
@@ -80,6 +87,12 @@ CG_MAP = {
     "EVAAUSDT": "evaa-protocol",
 }
 
+_copy_engine = SmartMoneyCopyEngine(
+    wallets_file=str(Path("smart_wallets.json")),
+    volume_spike_threshold=float(os.getenv("COPY_VOL_SPIKE_RATIO", "2.0")),
+    trailing_trail_pct=float(os.getenv("COPY_TRAILING_PCT", "0.05")),
+)
+
 
 def format_time_12h(dt_utc: Optional[datetime] = None) -> str:
     if dt_utc is None:
@@ -92,6 +105,21 @@ def format_time_12h(dt_utc: Optional[datetime] = None) -> str:
     if hour_12 == 0:
         hour_12 = 12
     return f"{hour_12:02d}:{minute:02d} {period}"
+
+
+def _fmt_12h_now() -> str:
+    return format_time_12h()
+
+
+def _fmt_px(val: Any) -> str:
+    try:
+        num = float(val)
+        if num != num or num in (float("inf"), float("-inf")):
+            return str(val)
+        decimals = 4 if abs(num) < 10 else 2
+        return f"{round(num, decimals):.{decimals}f}"
+    except Exception:
+        return str(val)
 
 
 def record_step_health(elapsed_ms: float) -> None:
@@ -609,9 +637,9 @@ def get_portfolio_snapshot(prices_map: Dict[str, float]) -> Dict[str, Any]:
         if px and qty > 0:
             val = float(px) * float(qty)
             total_val += val
-            breakdown_lines.append(f"• {sym}: {qty} (${val:.2f})")
+            breakdown_lines.append(f"• {sym}: {_fmt_px(qty)} (${val:.2f})")
         elif qty > 0:
-            breakdown_lines.append(f"• {sym}: {qty} (السعر غير متاح)")
+            breakdown_lines.append(f"• {sym}: {_fmt_px(qty)} (السعر غير متاح)")
     return {
         "total_val": total_val,
         "breakdown": "\n".join(breakdown_lines),
@@ -623,6 +651,35 @@ def compute_breakeven_price(action: str, entry: float, fee_rt_pct: float = FEE_R
     if str(action).upper() == "BUY":
         return entry * (1.0 + factor)
     return entry * (1.0 - factor)
+
+
+def run_smart_copy_hook(send_tg_func: Any) -> None:
+    stamp = _fmt_12h_now()
+    if os.getenv("STOP_ALL_TRADING", "0").strip() in {"1", "true", "yes"} or _copy_engine.stopped_manual:
+        res = _copy_engine.stop_everything_now("مفتاح الإيقاف الطارئ مفعل")
+        msg = (
+            f"🛑 إيقاف شامل لمحرك النسخ ({stamp})\n"
+            f"• الحالة: متوقف بالكامل\n"
+            f"• السبب: {res['reason']}\n"
+            f"• الصفقات المتأثرة: {res['affected_positions']}"
+        )
+        send_tg_func(msg)
+        return
+
+    snapshots_data = build_snapshots_from_smart_sources()
+    snapshots = snapshots_data.get("snapshots", []) if isinstance(snapshots_data, dict) else []
+    for snap in snapshots:
+        status_text = _copy_engine.process_snapshot(snap)
+        if status_text and any(tag in status_text for tag in ["🟢", "🔴"]):
+            send_tg_func(f"🤖 محرك النسخ ({stamp})\n{status_text}")
+
+
+def build_smart_money_report(wallets_file: str = "smart_wallets.json") -> str:
+    """تشغيل دورة محرك النسخ وإرجاع الملخص الكامل جاهزاً للسجل وتليجرام."""
+    cycle_result = run_copy_engine_cycle(wallets_file=str(Path(wallets_file)))
+    summary_text = str(cycle_result.get("summary_text", ""))
+    print(summary_text)
+    return summary_text
 
 
 def run_cycle() -> None:
@@ -661,12 +718,12 @@ def run_cycle() -> None:
                 t_used = prop.get("tf_used", "15m+1h")
                 msg = (
                     f"📊 تنبيه دخول ({sym}) - {t_used}\n"
-                    f"• الاتجاه: {prop.get('action')} ({prop.get('confidence', 0)}%)\n"
-                    f"• السعر: {price}\n"
-                    f"• الدخول: {prop.get('entry')}\n"
-                    f"• الوقف: {prop.get('stop_loss')}\n"
-                    f"• الهدف: {prop.get('take_profit')}\n"
-                    f"• وقف التعادل (+رسوم): {be_px:.6f}\n"
+                    f"• الاتجاه: {prop.get('action')} ({_fmt_px(prop.get('confidence', 0))}%)\n"
+                    f"• السعر: {_fmt_px(price)}\n"
+                    f"• الدخول: {_fmt_px(prop.get('entry'))}\n"
+                    f"• الوقف: {_fmt_px(prop.get('stop_loss'))}\n"
+                    f"• الهدف: {_fmt_px(prop.get('take_profit'))}\n"
+                    f"• وقف التعادل (+رسوم): {_fmt_px(be_px)}\n"
                     f"• مضاعف المخاطرة المقترح: {risk_mult:.2f}\n"
                     f"• R:R: {rr:.2f}\n"
                     f"• منطقة OB: {ob_txt}\n"
@@ -696,6 +753,20 @@ def run_cycle() -> None:
         except Exception as e:
             print(f"⚠️ تعذر إرسال تقرير المحفظة: {e}")
 
+    try:
+        run_smart_copy_hook(send_tg)
+    except Exception as e:
+        print(f"⚠️ تنبيه في hook المحافظ الذكية: {str(e)[:200]}")
+
+    try:
+        time.sleep(1)
+        wallets_report = build_smart_money_report("smart_wallets.json")
+        if wallets_report:
+            send_tg(wallets_report)
+            print("✅ تم إرسال ملخص المحافظ والنقاط الـ6 إلى تليجرام")
+    except Exception as e:
+        print(f"⚠️ تعذر إرسال ملخص المحافظ والنقاط الـ6: {str(e)[:200]}")
+
 
 def main() -> None:
     print(f"🚀 {format_time_12h()} | أطر (15m + 1h) البوت يعمل الآن (Binance + OB وسيولة الحيتان)")
@@ -716,59 +787,6 @@ def main() -> None:
         if RUN_ONCE:
             break
         time.sleep(INTERVAL)
-
-
-from copy_engine import SmartMoneyCopyEngine, run_copy_engine_cycle
-
-try:
-    from smart_sources import build_snapshots_from_smart_sources
-except ImportError:
-    from smart_sources import collect_smart_money_snapshots as build_snapshots_from_smart_sources
-
-_copy_engine = SmartMoneyCopyEngine(
-    wallets_file=str(Path("smart_wallets.json")),
-    volume_spike_threshold=float(os.getenv("COPY_VOL_SPIKE_RATIO", "2.0")),
-    trailing_trail_pct=float(os.getenv("COPY_TRAILING_PCT", "0.05")),
-)
-
-
-def _fmt_12h_now() -> str:
-    tz_offset = int(os.getenv("TZ_OFFSET_HOURS", "3"))
-    dt = datetime.now(timezone.utc) + timedelta(hours=tz_offset)
-    period = "ص" if dt.hour < 12 else "م"
-    h12 = dt.hour % 12
-    if h12 == 0:
-        h12 = 12
-    return f"{h12:02d}:{dt.minute:02d} {period}"
-
-
-def run_smart_copy_hook(send_tg_func: Any) -> None:
-    stamp = _fmt_12h_now()
-    if os.getenv("STOP_ALL_TRADING", "0").strip() in {"1", "true", "yes"} or _copy_engine.stopped_manual:
-        res = _copy_engine.stop_everything_now("مفتاح الإيقاف الطارئ مفعل")
-        msg = (
-            f"🛑 إيقاف شامل لمحرك النسخ ({stamp})\n"
-            f"• الحالة: متوقف بالكامل\n"
-            f"• السبب: {res['reason']}\n"
-            f"• الصفقات المتأثرة: {res['affected_positions']}"
-        )
-        send_tg_func(msg)
-        return
-
-    snapshots_data = build_snapshots_from_smart_sources()
-    snapshots = snapshots_data.get("snapshots", []) if isinstance(snapshots_data, dict) else []
-    for snap in snapshots:
-        status_text = _copy_engine.process_snapshot(snap)
-        if status_text and any(tag in status_text for tag in ["🟢", "🔴"]):
-            send_tg_func(f"🤖 محرك النسخ ({stamp})\n{status_text}")
-
-
-def build_smart_money_report(wallets_file: str = "smart_wallets.json") -> str:
-    """تشغيل دورة محرك النسخ وإرجاع الملخص الكامل جاهزاً للسجل وتليجرام."""
-    cycle_result = run_copy_engine_cycle(wallets_file=str(Path(wallets_file)))
-    summary_text = str(cycle_result.get("summary_text", ""))
-    print(summary_text)
-    return summary_text
 
 
 if __name__ == "__main__":
