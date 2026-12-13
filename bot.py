@@ -41,7 +41,6 @@ PORTFOLIO_HOLDINGS: Dict[str, float] = {
 }
 PORTFOLIO_REPORT_EVERY = int(os.getenv("PORTFOLIO_REPORT_EVERY", "1"))
 
-# إعدادات طبقات الحماية والتقوية الجديدة
 FEE_RT_PCT = float(os.getenv("FEE_RT_PCT", "0.19"))
 MAX_EST_SLIPPAGE_PCT = float(os.getenv("MAX_EST_SLIPPAGE_PCT", "0.25"))
 MIN_TP1_FEE_MULT = float(os.getenv("MIN_TP1_FEE_MULT", "3.0"))
@@ -675,7 +674,6 @@ def run_smart_copy_hook(send_tg_func: Any) -> None:
 
 
 def build_smart_money_report(wallets_file: str = "smart_wallets.json") -> str:
-    """تشغيل دورة محرك النسخ وإرجاع الملخص الكامل جاهزاً للسجل وتليجرام."""
     cycle_result = run_copy_engine_cycle(wallets_file=str(Path(wallets_file)))
     summary_text = str(cycle_result.get("summary_text", ""))
     print(summary_text)
