@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 from copy_engine import SmartMoneyCopyEngine, run_copy_engine_cycle
+from gold_signal import scan_xau_buy_signal
 
 try:
     from smart_sources import build_snapshots_from_smart_sources
@@ -429,7 +430,7 @@ def propose(
             f"Liquidity/whales: vol15_ratio={liq_info['vol_ratio']:.2f}, sweep_bull={liq_info['sweep_bull']}, "
             f"sweep_bear={liq_info['sweep_bear']}, whale_side={liq_info['whale_side']}. "
             f"Recent 15m: {json.dumps(recent15)}. Recent 1h: {json.dumps(recent1h)}. "
-            f"Propose BUY or SELL only when 15m/1h OB and liquidity align. "
+            f"Propose BUY only when 15m/1h OB and liquidity align. Never return SELL. "
             f'Return JSON only: {{"action":"BUY"|"SELL"|"NONE","entry":float,"stop_loss":float,"take_profit":float,"confidence":int,"reason":"..."}}'
         )
         try:
@@ -450,8 +451,9 @@ def propose(
             if txt.startswith("```"):
                 txt = txt.strip("`").replace("json", "", 1).strip()
             data = json.loads(txt)
-            if isinstance(data, dict) and "action" in data:
+            if isinstance(data, dict) and str(data.get("action", "NONE")).upper() == "BUY":
                 return data
+            return {"action": "NONE", "confidence": 0, "reason": "إشارات البيع معطلة؛ البوت شراء فقط"}
         except Exception:
             pass
 
@@ -469,17 +471,6 @@ def propose(
             "confidence": 68,
             "tf_used": tf_txt,
             "reason": f"بدعم سيولة شراء ({tf_txt})",
-        }
-    if bear_ok and (liq_info["sweep_bear"] or liq_info["imbalance_ratio"] <= 0.80):
-        tf_txt = "1h + 15m" if (ob1h["near_bear_ob"] and ob15["near_bear_ob"]) else ("1h" if ob1h["near_bear_ob"] else "15m")
-        return {
-            "action": "SELL",
-            "entry": price,
-            "stop_loss": price + rng,
-            "take_profit": price - rng * 1.6,
-            "confidence": 68,
-            "tf_used": tf_txt,
-            "reason": f"بدعم سيولة بيع ({tf_txt})",
         }
     return {"action": "NONE", "confidence": 40, "reason": "NONE"}
 
@@ -540,7 +531,7 @@ def check_harness(
     liq_info: Dict[str, Any],
 ) -> Tuple[bool, str, float, float]:
     act = str(prop.get("action", "NONE")).upper()
-    if act not in ("BUY", "SELL"):
+    if act != "BUY":
         return False, "NONE", 0.0, 1.0
     if time.time() - last_alert.get(sym, 0.0) < COOLDOWN:
         return False, "Cooldown", 0.0, 1.0
@@ -736,6 +727,28 @@ def run_cycle() -> None:
         except Exception as e:
             print(f"❌ {sym}: {str(e)[:200]}")
         time.sleep(4)
+
+    # XAU/USD spot gold: buy-only alerts, independent from crypto symbols.
+    try:
+        gold = scan_xau_buy_signal()
+        if gold:
+            gold_msg = (
+                f"🟡 فرصة شراء الذهب العالمي (XAU/USD)\n"
+                f"• الثمن الحالي/الدخول: {_fmt_px(gold['entry'])}\n"
+                f"• وقف الخسارة: {_fmt_px(gold['stop_loss'])}\n"
+                f"• الهدف: {_fmt_px(gold['take_profit'])}\n"
+                f"• R:R: {gold['rr']:.2f}\n"
+                f"• الثقة: {gold['confidence']}%\n"
+                f"• الفريمات: 15m + 1h\n"
+                f"• السبب: {gold['reason']}\n"
+                f"• المصدر: XAUS XAU/USD spot (سعر استرشادي، ليس سعر تنفيذ وسيط)"
+            )
+            send_tg(gold_msg)
+            print("✅ تم إرسال إشارة شراء الذهب")
+        else:
+            print("[XAUUSD]: لا توجد فرصة شراء مستوفية للشروط")
+    except Exception as e:
+        print(f"⚠️ تعذر فحص الذهب XAU/USD: {str(e)[:180]}")
 
     if PORTFOLIO_REPORT_EVERY > 0 and (cycle_count % PORTFOLIO_REPORT_EVERY == 0):
         try:
