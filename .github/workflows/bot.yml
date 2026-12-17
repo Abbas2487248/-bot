@@ -1,18 +1,20 @@
-       
-    
-  
 name: Telegram Trading Bot
 
 on:
   push:
     branches: [main]
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "0 */6 * * *"
   workflow_dispatch:
+
+concurrency:
+  group: telegram-trading-bot
+  cancel-in-progress: false
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 360
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -25,20 +27,15 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run single cycle
+      - name: Run for up to 6 hours
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           GEMINI_MODEL: gemini-flash-lite-latest
           TZ_OFFSET_HOURS: "3"
-          RUN_ONCE: "1"
+          INTERVAL: "600"
+          RUN_ONCE: "0"
           SEND_START_MSG: "1"
           STOP_ALL_TRADING: "0"
         run: python bot.py
-  
-    
-    
-        
-
-    
