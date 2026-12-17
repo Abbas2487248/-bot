@@ -703,22 +703,26 @@ def run_cycle() -> None:
                 else:
                     ob_txt = f"1h:{ob1h['bear_ob']} | 15m:{ob15['bear_ob']}"
 
-                be_px = compute_breakeven_price(str(prop["action"]), float(prop["entry"]))
+                entry_px = float(prop["entry"])
+                sl_px = float(prop["stop_loss"])
+                tp2_px = float(prop["take_profit"])
+                tp1_px = entry_px + (entry_px - sl_px)
+                be_px = compute_breakeven_price(str(prop["action"]), entry_px)
                 t_used = prop.get("tf_used", "15m+1h")
                 msg = (
-                    f"📊 تنبيه دخول ({sym}) - {t_used}\n"
-                    f"• الاتجاه: {prop.get('action')} ({_fmt_px(prop.get('confidence', 0))}%)\n"
-                    f"• السعر: {_fmt_px(price)}\n"
-                    f"• الدخول: {_fmt_px(prop.get('entry'))}\n"
-                    f"• الوقف: {_fmt_px(prop.get('stop_loss'))}\n"
-                    f"• الهدف: {_fmt_px(prop.get('take_profit'))}\n"
-                    f"• وقف التعادل (+رسوم): {_fmt_px(be_px)}\n"
-                    f"• مضاعف المخاطرة المقترح: {risk_mult:.2f}\n"
-                    f"• R:R: {rr:.2f}\n"
+                    f"🟢 إشارة شراء BUY ({sym}) - {t_used}\n"
+                    f"• الدخول: {_fmt_px(entry_px)}\n"
+                    f"• وقف الخسارة SL: {_fmt_px(sl_px)}\n"
+                    f"• الهدف الأول TP1 (1R): {_fmt_px(tp1_px)}\n"
+                    f"• الهدف الثاني TP2: {_fmt_px(tp2_px)}\n"
+                    f"• وقف التعادل بعد TP1 (+رسوم): {_fmt_px(be_px)}\n"
+                    f"• الثقة: {_fmt_px(prop.get('confidence', 0))}% | R:R إلى TP2: {rr:.2f}\n"
+                    f"• السعر الحالي: {_fmt_px(price)}\n"
                     f"• منطقة OB: {ob_txt}\n"
-                    f"• معطيات السيولة/الحيتان: {liq_info['whale_side']} (Vol {liq_info['vol_ratio']:.2f}x)\n"
+                    f"• السيولة/الحيتان: {liq_info['whale_side']} (Vol {liq_info['vol_ratio']:.2f}x)\n"
                     f"• المصدر: {src_label}\n"
-                    f"• السبب: {prop.get('reason', '')}"
+                    f"• السبب: {prop.get('reason', '')}\n"
+                    f"⚠️ إشارة تحليلية فقط؛ تحقق من السعر قبل أي تنفيذ."
                 )
                 send_tg(msg)
                 last_alert[sym] = time.time()
@@ -732,16 +736,21 @@ def run_cycle() -> None:
     try:
         gold = scan_xau_buy_signal()
         if gold:
+            gold_entry = float(gold["entry"])
+            gold_sl = float(gold["stop_loss"])
+            gold_tp2 = float(gold["take_profit"])
+            gold_tp1 = gold_entry + (gold_entry - gold_sl)
             gold_msg = (
-                f"🟡 فرصة شراء الذهب العالمي (XAU/USD)\n"
-                f"• الثمن الحالي/الدخول: {_fmt_px(gold['entry'])}\n"
-                f"• وقف الخسارة: {_fmt_px(gold['stop_loss'])}\n"
-                f"• الهدف: {_fmt_px(gold['take_profit'])}\n"
-                f"• R:R: {gold['rr']:.2f}\n"
-                f"• الثقة: {gold['confidence']}%\n"
+                f"🟢 إشارة شراء الذهب BUY (XAU/USD)\n"
+                f"• الدخول: {_fmt_px(gold_entry)}\n"
+                f"• وقف الخسارة SL: {_fmt_px(gold_sl)}\n"
+                f"• الهدف الأول TP1 (1R): {_fmt_px(gold_tp1)}\n"
+                f"• الهدف الثاني TP2: {_fmt_px(gold_tp2)}\n"
+                f"• R:R إلى TP2: {gold['rr']:.2f} | الثقة: {gold['confidence']}%\n"
                 f"• الفريمات: 15m + 1h\n"
                 f"• السبب: {gold['reason']}\n"
-                f"• المصدر: XAUS XAU/USD spot (سعر استرشادي، ليس سعر تنفيذ وسيط)"
+                f"• المصدر: XAUS XAU/USD spot (سعر استرشادي، ليس سعر تنفيذ وسيط)\n"
+                f"⚠️ إشارة تحليلية فقط؛ تحقق من السعر قبل أي تنفيذ."
             )
             send_tg(gold_msg)
             print("✅ تم إرسال إشارة شراء الذهب")
