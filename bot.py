@@ -327,87 +327,128 @@ def get_ohlcv_tf(sym: str, tf: str = "1h") -> Tuple[List[Dict[str, float]], str]
     raise RuntimeError(" | ".join(errs) if errs else f"تعذر جلب بيانات {sym} ({tf})")
 
 
+def _ema(values: List[float], period: int = 20) -> float:
+    if not values:
+        return 0.0
+    alpha = 2.0 / (period + 1.0)
+    result = float(values[0])
+    for value in values[1:]:
+        result = alpha * float(value) + (1.0 - alpha) * result
+    return result
+
+
+def _trend_state(candles: List[Dict[str, float]]) -> Dict[str, Any]:
+    closes = [float(c["c"]) for c in candles if float(c.get("c", 0)) > 0]
+    if len(closes) < 25:
+        return {"bull": False, "bear": False, "ema20": 0.0, "ema20_prev": 0.0}
+    ema_now = _ema(closes[-20:], 20)
+    ema_prev = _ema(closes[-21:-1], 20)
+    bull = closes[-1] > ema_now and ema_now > ema_prev
+    bear = closes[-1] < ema_now and ema_now < ema_prev
+    return {"bull": bull, "bear": bear, "ema20": ema_now, "ema20_prev": ema_prev}
+
+
 def detect_order_block(candles: List[Dict[str, float]], price: float) -> Dict[str, Any]:
-    bull_ob: Optional[Tuple[float, float]] = None
-    bear_ob: Optional[Tuple[float, float]] = None
+    """Find the latest unmitigated OB preceded by displacement and a local structure break."""
+    bull_ob = None
+    bear_ob = None
+    if len(candles) < 25:
+        return {"bull_ob": None, "bear_ob": None, "near_bull_ob": False, "near_bear_ob": False}
 
-    for i in range(2, len(candles) - 1):
-        prev_c = candles[i - 1]
-        curr_c = candles[i]
-        if prev_c["c"] < prev_c["o"] and curr_c["c"] > curr_c["o"]:
-            bull_ob = (min(prev_c["l"], curr_c["l"]), max(prev_c["h"], curr_c["h"]))
-        if prev_c["c"] > prev_c["o"] and curr_c["c"] < curr_c["o"]:
-            bear_ob = (min(prev_c["l"], curr_c["l"]), max(prev_c["h"], curr_c["h"]))
+    recent = candles[-40:]
+    ranges = [max(0.0, float(c["h"]) - float(c["l"])) for c in recent[-21:-1]]
+    atr = sum(ranges) / max(1, len(ranges))
+    if atr <= 0:
+        return {"bull_ob": None, "bear_ob": None, "near_bull_ob": False, "near_bear_ob": False}
 
-    near_bull_ob = False
-    near_bear_ob = False
-    if bull_ob:
-        lo, hi = bull_ob
-        near_bull_ob = (lo * 0.992) <= price <= (hi * 1.008)
-    if bear_ob:
-        lo, hi = bear_ob
-        near_bear_ob = (lo * 0.992) <= price <= (hi * 1.012)
+    # Exclude the latest candle from OB creation; it may still be forming.
+    for i in range(max(2, len(recent) - 18), len(recent) - 1):
+        candle = recent[i]
+        nxt = recent[i + 1]
+        body = abs(float(nxt["c"]) - float(nxt["o"]))
+        prior_high = max(float(x["h"]) for x in recent[max(0, i - 8):i])
+        prior_low = min(float(x["l"]) for x in recent[max(0, i - 8):i])
+        if (float(candle["c"]) < float(candle["o"]) and
+                float(nxt["c"]) > float(nxt["o"]) and
+                body >= atr * 0.8 and float(nxt["c"]) > prior_high):
+            zone = (float(candle["l"]), float(candle["h"]))
+            # A bullish block is invalid after a later close below its low.
+            if not any(float(x["c"]) < zone[0] for x in recent[i + 2:]):
+                bull_ob = zone
+        if (float(candle["c"]) > float(candle["o"]) and
+                float(nxt["c"]) < float(nxt["o"]) and
+                body >= atr * 0.8 and float(nxt["c"]) < prior_low):
+            zone = (float(candle["l"]), float(candle["h"]))
+            if not any(float(x["c"]) > zone[1] for x in recent[i + 2:]):
+                bear_ob = zone
 
+    near_bull = bool(bull_ob and bull_ob[0] * 0.998 <= price <= bull_ob[1] * 1.004)
+    near_bear = bool(bear_ob and bear_ob[0] * 0.998 <= price <= bear_ob[1] * 1.004)
     return {
-        "bull_ob": bull_ob,
-        "bear_ob": bear_ob,
-        "near_bull_ob": near_bull_ob,
-        "near_bear_ob": near_bear_ob,
+        "bull_ob": bull_ob, "bear_ob": bear_ob,
+        "near_bull_ob": near_bull, "near_bear_ob": near_bear,
     }
-
 
 def get_liquidity_and_whales(
     sym: str, c15: List[Dict[str, float]], c1h: List[Dict[str, float]]
 ) -> Dict[str, Any]:
-    price = c15[-1]["c"]
-    vols15 = [c.get("v", 0.0) for c in c15[:-1] if c.get("v", 0.0) > 0]
+    price = float(c15[-1]["c"])
+    vols15 = [float(c.get("v", 0.0)) for c in c15[-21:-1] if float(c.get("v", 0.0)) > 0]
     avg_vol15 = (sum(vols15) / len(vols15)) if vols15 else 0.0
-    curr_vol15 = c15[-1].get("v", 0.0)
-    vol_ratio15 = (curr_vol15 / avg_vol15) if avg_vol15 > 0 else 1.0
+    curr_vol15 = float(c15[-1].get("v", 0.0))
+    vol_ratio15 = (curr_vol15 / avg_vol15) if avg_vol15 > 0 else 0.0
 
-    prev_low15 = min(c["l"] for c in c15[-11:-1])
-    prev_high15 = max(c["h"] for c in c15[-11:-1])
-    sweep_bull15 = c15[-1]["l"] < prev_low15 and price > prev_low15
-    sweep_bear15 = c15[-1]["h"] > prev_high15 and price < prev_high15
+    prior = c15[-11:-1]
+    prev_low15 = min(float(c["l"]) for c in prior)
+    prev_high15 = max(float(c["h"]) for c in prior)
+    last15 = c15[-1]
+    sweep_bull15 = float(last15["l"]) < prev_low15 and price > prev_low15 and price > float(last15["o"])
+    sweep_bear15 = float(last15["h"]) > prev_high15 and price < prev_high15 and price < float(last15["o"])
 
-    prev_low1h = min(c["l"] for c in c1h[-11:-1])
-    prev_high1h = max(c["h"] for c in c1h[-11:-1])
-    sweep_bull1h = c1h[-1]["l"] < prev_low1h and c1h[-1]["c"] > prev_low1h
-    sweep_bear1h = c1h[-1]["h"] > prev_high1h and c1h[-1]["c"] < prev_high1h
+    prior1h = c1h[-11:-1]
+    prev_low1h = min(float(c["l"]) for c in prior1h)
+    prev_high1h = max(float(c["h"]) for c in prior1h)
+    last1h = c1h[-1]
+    sweep_bull1h = float(last1h["l"]) < prev_low1h and float(last1h["c"]) > prev_low1h
+    sweep_bear1h = float(last1h["h"]) > prev_high1h and float(last1h["c"]) < prev_high1h
 
-    imbalance_ratio = 1.0
-    whale_side = "محايد"
-    book_data, _ = http_get_json(
+    imbalance = 1.0
+    book_side = "محايد"
+    book, _ = http_get_json(
         "https://api.binance.com/api/v3/depth",
-        params={"symbol": sym, "limit": 50},
-        timeout=10.0,
-        retries=2,
+        params={"symbol": sym, "limit": 50}, timeout=10.0, retries=2,
     )
-    if isinstance(book_data, dict):
-        bids = book_data.get("bids", [])
-        asks = book_data.get("asks", [])
-        bid_notional = sum(float(p) * float(q) for p, q in bids if len(p) and len(q)) if bids else 0.0
-        ask_notional = sum(float(p) * float(q) for p, q in asks if len(p) and len(q)) if asks else 0.0
-        if ask_notional > 0:
-            imbalance_ratio = bid_notional / ask_notional
-            if imbalance_ratio >= 1.25:
-                whale_side = "تجميع شراء (أقوى Bids)"
-            elif imbalance_ratio <= 0.80:
-                whale_side = "تصريف بيع (أقوى Asks)"
+    if isinstance(book, dict):
+        bids, asks = book.get("bids", []), book.get("asks", [])
+        bid_value = sum(float(p) * float(q) for p, q in bids if p and q)
+        ask_value = sum(float(p) * float(q) for p, q in asks if p and q)
+        if ask_value > 0:
+            imbalance = bid_value / ask_value
+            if imbalance >= 1.25:
+                book_side = "ميل دفتر الأوامر للشراء"
+            elif imbalance <= 0.80:
+                book_side = "ميل دفتر الأوامر للبيع"
 
-    sweep_bull = sweep_bull15 or sweep_bull1h
-    sweep_bear = sweep_bear15 or sweep_bear1h
-    whale_signal = (vol_ratio15 >= 1.35) or sweep_bull or sweep_bear or (whale_side != "محايد")
-
+    trend15 = _trend_state(c15)
+    trend1h = _trend_state(c1h)
+    bull_sweep = sweep_bull15 or sweep_bull1h
+    bear_sweep = sweep_bear15 or sweep_bear1h
+    # A buy confirmation requires positive volume plus either a bullish sweep
+    # or bid-side order-book imbalance. This is NOT proof of whale activity.
+    buy_flow_ok = (vol_ratio15 >= 1.20) and (bull_sweep or imbalance >= 1.25)
     return {
         "vol_ratio": vol_ratio15,
-        "sweep_bull": sweep_bull,
-        "sweep_bear": sweep_bear,
-        "imbalance_ratio": imbalance_ratio,
-        "whale_side": whale_side,
-        "whale_signal": whale_signal,
+        "sweep_bull": bull_sweep,
+        "sweep_bear": bear_sweep,
+        "imbalance_ratio": imbalance,
+        "whale_side": book_side,
+        "whale_signal": buy_flow_ok,
+        "buy_flow_ok": buy_flow_ok,
+        "trend15_bull": trend15["bull"],
+        "trend15_bear": trend15["bear"],
+        "trend1h_bull": trend1h["bull"],
+        "trend1h_bear": trend1h["bear"],
     }
-
 
 def propose(
     sym: str,
@@ -417,63 +458,59 @@ def propose(
     ob1h: Dict[str, Any],
     liq_info: Dict[str, Any],
 ) -> Dict[str, Any]:
-    price = c15[-1]["c"]
-    recent15 = c15[-10:]
-    recent1h = c1h[-10:]
+    price = float(c15[-1]["c"])
+    recent15, recent1h = c15[-10:], c1h[-10:]
+    aligned = (
+        bool(liq_info.get("trend1h_bull")) and
+        bool(liq_info.get("trend15_bull")) and
+        bool(ob15.get("near_bull_ob")) and
+        bool(liq_info.get("buy_flow_ok")) and
+        not bool(liq_info.get("sweep_bear"))
+    )
 
     if GEMINI_KEY:
         prompt = (
-            f"You are a disciplined multi-timeframe trading analyst for {sym}. "
-            f"Current close: {price}. "
-            f"1h OB: near_bull={ob1h['near_bull_ob']}, near_bear={ob1h['near_bear_ob']}. "
-            f"15m OB: near_bull={ob15['near_bull_ob']}, near_bear={ob15['near_bear_ob']}. "
-            f"Liquidity/whales: vol15_ratio={liq_info['vol_ratio']:.2f}, sweep_bull={liq_info['sweep_bull']}, "
-            f"sweep_bear={liq_info['sweep_bear']}, whale_side={liq_info['whale_side']}. "
-            f"Recent 15m: {json.dumps(recent15)}. Recent 1h: {json.dumps(recent1h)}. "
-            f"Propose BUY only when 15m/1h OB and liquidity align. Never return SELL. "
-            f'Return JSON only: {{"action":"BUY"|"SELL"|"NONE","entry":float,"stop_loss":float,"take_profit":float,"confidence":int,"reason":"..."}}'
+            f"Analyze {sym}. BUY-only. Current price {price}. "
+            f"Trend 1h bullish={liq_info.get('trend1h_bull')}; "
+            f"trend 15m bullish={liq_info.get('trend15_bull')}. "
+            f"15m bullish OB nearby={ob15.get('near_bull_ob')}; "
+            f"1h bullish OB nearby={ob1h.get('near_bull_ob')}. "
+            f"Confirmed buy flow={liq_info.get('buy_flow_ok')}; "
+            f"volume ratio={liq_info.get('vol_ratio', 0):.2f}; "
+            f"bullish sweep={liq_info.get('sweep_bull')}; bearish sweep={liq_info.get('sweep_bear')}. "
+            f"15m candles={json.dumps(recent15)} 1h candles={json.dumps(recent1h)}. "
+            f"Return BUY only if all hard filters align; otherwise NONE. Never SELL. "
+            f'Return JSON only: {{"action":"BUY"|"NONE","entry":float,"stop_loss":float,"take_profit":float,"confidence":int,"reason":"..."}}'
         )
         try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_KEY}"
-            res = http_post_json(
-                url,
-                {"contents": [{"parts": [{"text": prompt}]}]},
-                timeout=16.0,
-                retries=2,
-            )
-            txt = (
-                res.get("candidates", [{}])[0]
-                .get("content", {})
-                .get("parts", [{}])[0]
-                .get("text", "")
-                .strip()
-            )
+            res = http_post_json(url, {"contents": [{"parts": [{"text": prompt}]}]}, timeout=16.0, retries=2)
+            txt = res.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
             if txt.startswith("```"):
                 txt = txt.strip("`").replace("json", "", 1).strip()
             data = json.loads(txt)
-            if isinstance(data, dict) and str(data.get("action", "NONE")).upper() == "BUY":
+            if isinstance(data, dict) and str(data.get("action", "NONE")).upper() == "BUY" and aligned:
+                data["tf_used"] = "15m + 1h"
                 return data
-            return {"action": "NONE", "confidence": 0, "reason": "إشارات البيع معطلة؛ البوت شراء فقط"}
         except Exception:
             pass
 
-    rng = max(sum((c["h"] - c["l"]) for c in c15[-6:]) / 6.0, price * 0.003)
-    bull_ok = ob15["near_bull_ob"] or ob1h["near_bull_ob"]
-    bear_ok = ob15["near_bear_ob"] or ob1h["near_bear_ob"]
-
-    if bull_ok and (liq_info["sweep_bull"] or liq_info["imbalance_ratio"] >= 1.25):
-        tf_txt = "1h + 15m" if (ob1h["near_bull_ob"] and ob15["near_bull_ob"]) else ("1h" if ob1h["near_bull_ob"] else "15m")
-        return {
-            "action": "BUY",
-            "entry": price,
-            "stop_loss": price - rng,
-            "take_profit": price + rng * 1.6,
-            "confidence": 68,
-            "tf_used": tf_txt,
-            "reason": f"بدعم سيولة شراء ({tf_txt})",
-        }
-    return {"action": "NONE", "confidence": 40, "reason": "NONE"}
-
+    if not aligned:
+        return {"action": "NONE", "confidence": 0, "reason": "الاتجاه أو OB أو تأكيد تدفق الشراء غير مكتمل"}
+    ranges = [float(c["h"]) - float(c["l"]) for c in c15[-14:-1]]
+    atr = sum(ranges) / max(1, len(ranges))
+    zone = ob15.get("bull_ob")
+    stop_base = float(zone[0]) if zone else price - atr
+    stop = min(stop_base, price - atr * 0.25)
+    risk = price - stop
+    if risk <= 0:
+        return {"action": "NONE", "confidence": 0, "reason": "وقف الخسارة غير صالح"}
+    return {
+        "action": "BUY", "entry": price, "stop_loss": stop,
+        "take_profit": price + risk * 1.8, "confidence": 72,
+        "tf_used": "15m + 1h",
+        "reason": "اتجاه الساعة و15m صاعد + OB صاعد قريب + تأكيد حجم/سيولة شراء",
+    }
 
 def check_hardening_layers(
     sym: str,
@@ -536,14 +573,12 @@ def check_harness(
     if time.time() - last_alert.get(sym, 0.0) < COOLDOWN:
         return False, "Cooldown", 0.0, 1.0
 
-    has_bull_ob = ob15["near_bull_ob"] or ob1h["near_bull_ob"]
-    has_bear_ob = ob15["near_bear_ob"] or ob1h["near_bear_ob"]
-    if act == "BUY" and not has_bull_ob:
-        return False, "No Bullish OB (15m/1h)", 0.0, 1.0
-    if act == "SELL" and not has_bear_ob:
-        return False, "No Bearish OB (15m/1h)", 0.0, 1.0
-    if not liq_info["whale_signal"]:
-        return False, "No Whale/Liq", 0.0, 1.0
+    if not ob15.get("near_bull_ob"):
+        return False, "No confirmed 15m Bullish OB", 0.0, 1.0
+    if not liq_info.get("trend1h_bull") or not liq_info.get("trend15_bull"):
+        return False, "Trend not bullish on both timeframes", 0.0, 1.0
+    if not liq_info.get("buy_flow_ok") or liq_info.get("sweep_bear"):
+        return False, "Buy flow confirmation missing / bearish sweep", 0.0, 1.0
 
     try:
         conf = float(prop.get("confidence", 0.0))
