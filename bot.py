@@ -16,7 +16,7 @@ except ImportError:
     from smart_sources import collect_smart_money_snapshots as build_snapshots_from_smart_sources
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-CHAT_ID = os.getenv("CHAT_ID", "6205295592").strip()
+CHAT_ID = os.getenv("CHAT_ID", "745231179").strip()
 GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 
